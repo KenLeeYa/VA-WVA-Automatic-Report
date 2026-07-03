@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+~$*
+Projects/Output/*.docx
+Projects/Temp/*
+logs/*.log
