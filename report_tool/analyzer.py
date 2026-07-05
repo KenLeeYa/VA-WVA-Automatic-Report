@@ -16,9 +16,9 @@ class ReportData:
         allowed = {sev for sev, key in [("Critical","IncludeCritical"),("High","IncludeHigh"),("Medium","IncludeMedium"),("Low","IncludeLow")] if cfg.yes(key, True)}
         self.findings = [f for f in findings if f.severity in allowed]
         self.all_targets = sorted(set(all_targets) | {f.target for f in findings if f.target}, key=natural_key)
-        self.apply_overrides()
+        self._apply_overrides()
 
-    def apply_overrides(self):
+    def _apply_overrides(self):
         by_id, by_name = {}, {}
         for row in self.cfg.overrides:
             pid = row.get("弱點編號", "") or row.get("Plugin ID", "")
