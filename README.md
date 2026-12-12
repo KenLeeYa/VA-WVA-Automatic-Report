@@ -1,3 +1,5 @@
+> **狀態（2026-12-12）**：現行整合版（v1.0.10 已合併至 main）。主線開發已移至 [WVA-Automatic-Report](https://github.com/KenLeeYa/WVA-Automatic-Report)；本專案維持可用，待 WVA 新版達到 VA 功能對等（Nessus 主機掃描整合）後封存（清理計畫 D3）。
+
 # VA / WVA 整合報告產製工具 v1.0.10
 
 本工具將 Nessus 主機弱點掃描（VA）與 HCL AppScan 網站弱點掃描（WVA）整合為同一套流程。核心設計不再依賴固定 `document.tables[n]`，而是依 Word 表頭、黃色標記與巨集名稱定位資料區塊，因此範本增刪固定段落時較不容易錯位。
