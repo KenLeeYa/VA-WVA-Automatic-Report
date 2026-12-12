@@ -23,6 +23,8 @@ from .docx_utils import (
     set_cell_text,
     set_paragraph_text,
     underline_confidentiality_names,
+    color_terms_in_paragraph,
+    color_terms_in_cell,
 )
 
 SEVERITY_SEQUENCE = ["Critical", "High", "Medium", "Low"]
@@ -81,6 +83,30 @@ def _set_cell_font_color(cell, color_hex: str):
             paragraph.add_run("")
         for run in paragraph.runs:
             run.font.color.rgb = color
+
+
+def _color_name_cell(cell, name: str, severity: str, colors: dict[str, str]):
+    if name:
+        color_terms_in_cell(cell, {name: colors.get(severity, "000000")})
+
+
+def _color_unique_vulnerability_names(doc, data, colors: dict[str, str]):
+    severities_by_name = {}
+    for group in data.grouped_vulnerabilities():
+        name = str(group.get("name") or "").strip()
+        if name:
+            severities_by_name.setdefault(name, set()).add(group["severity"])
+    term_colors = {
+        name: colors[next(iter(severities))]
+        for name, severities in severities_by_name.items()
+        if len(severities) == 1
+    }
+    for paragraph in doc.paragraphs:
+        color_terms_in_paragraph(paragraph, term_colors)
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                color_terms_in_cell(cell, term_colors)
 
 
 def _set_row_font_color(row, color_hex: str):
@@ -213,6 +239,9 @@ def _fill_common(doc, data, cfg, colors):
             top_rows = [[1, empty, empty, empty]]
         replace_rows(top_table, top_rows, 1, 1)
         _color_data_rows(top_table, [g["severity"] for g in top_groups] or [None], 1, colors)
+        for row_index, group in enumerate(top_groups, 1):
+            if row_index < len(top_table.rows) and len(top_table.rows[row_index].cells) > 2:
+                _color_name_cell(top_table.rows[row_index].cells[2], group["name"], group["severity"], colors)
 
     # 參、弱點摘要及分析說明：同樣依每筆風險套用配色，總計列維持黑色。
     summary_table = find_table(doc, ["項次", "弱點等級", "弱點名稱", "弱點數量"], max_rows=1)
@@ -227,6 +256,9 @@ def _fill_common(doc, data, cfg, colors):
         summary_severities.append(None)
         replace_rows(summary_table, summary_rows, 1, 1)
         _color_data_rows(summary_table, summary_severities, 1, colors)
+        for row_index, group in enumerate(summary_groups, 1):
+            if row_index < len(summary_table.rows) and len(summary_table.rows[row_index].cells) > 2:
+                _color_name_cell(summary_table.rows[row_index].cells[2], group["name"], group["severity"], colors)
 
 
 def _detail_tables(doc) -> list[Table]:
@@ -261,10 +293,13 @@ def _fill_wva_detail_table(table: Table, severity: str, group, empty: str, color
         set_cell_text(table.rows[1].cells[1], name)
         if colorize:
             _set_row_font_color(table.rows[1], colors.get(severity, "000000"))
+            _color_name_cell(table.rows[1].cells[1], name, severity, colors)
     if len(table.rows) > 3:
         set_cell_text(table.rows[3].cells[0], endpoints)
     if len(table.rows) > 5:
         set_cell_text(table.rows[5].cells[0], solution)
+        if group is not None:
+            color_terms_in_cell(table.rows[5].cells[0], {name: colors.get(severity, "000000")})
 
 
 def _fill_result_details(doc, data, cfg, colors):
@@ -315,14 +350,19 @@ def _fill_appendices(doc, data, cfg):
     empty = "N/A"
     # Four risk-specific "弱點名稱 / URL" tables.
     tables = find_tables(doc, ["弱點名稱", "URL"], max_rows=1)
+    colors = _severity_colors(doc)
     for table, sev in zip(tables, SEVERITY_SEQUENCE):
+        groups = data.grouped_vulnerabilities(sev)
         rows = []
-        for group in data.grouped_vulnerabilities(sev):
+        for group in groups:
             urls = "\n".join(sorted({x.endpoint for x in group["items"]}, key=natural_key))
             rows.append([f"{group['name']}（共{len(group['items'])}筆弱點）", urls])
         if not rows:
             rows = [[empty, empty]]
         replace_rows(table, rows, 1, 1)
+        for row_index, group in enumerate(groups, 1):
+            if row_index < len(table.rows):
+                _color_name_cell(table.rows[row_index].cells[0], group["name"], sev, colors)
 
     _fill_affected_systems(doc, data, cfg)
 
@@ -415,81 +455,113 @@ def _find_affected_system_template(doc):
     return body, start, end, [deepcopy(x) for x in children[start:end]]
 
 
-def _fill_affected_system_block(block_elements, doc, spec, findings, empty: str):
-    paragraphs = [Paragraph(el, doc) for el in block_elements if el.tag == qn("w:p")]
-    tables = [Table(el, doc) for el in block_elements if el.tag == qn("w:tbl")]
-
-    # The first Heading 3 paragraph is the affected-system title.
-    for paragraph in paragraphs:
-        if paragraph.style and paragraph.style.name == "Heading 3":
-            set_paragraph_text(paragraph, spec["title"])
-            break
-
-    severity_paragraphs = {}
-    name_paragraphs = {}
-    current_severity = None
-    for paragraph in paragraphs:
-        text = norm(paragraph.text)
-        matched = None
-        for severity in SEVERITY_SEQUENCE:
-            if text == norm(f"風險等級：{severity}"):
-                matched = severity
-                break
-        if matched:
-            current_severity = matched
-            severity_paragraphs[matched] = paragraph
+def _group_target_findings(findings, severity: str):
+    groups = {}
+    for finding in findings:
+        if finding.severity != severity:
             continue
-        if current_severity and text.startswith(norm("弱點名稱：")):
-            name_paragraphs[current_severity] = paragraph
-            current_severity = None
+        key = (finding.plugin_id, finding.name)
+        groups.setdefault(key, []).append(finding)
+    return sorted(groups.items(), key=lambda item: natural_key(item[0][1]))
 
-    url_tables = [
-        table for table in tables
-        if len(table.rows) >= 1
-        and len(table.rows[0].cells) == 1
-        and norm(table.rows[0].cells[0].text) == norm("URL")
-    ]
 
-    for index, severity in enumerate(SEVERITY_SEQUENCE):
-        severity_findings = [f for f in findings if f.severity == severity]
-        names = sorted({f.name.strip() for f in severity_findings if f.name.strip()}, key=natural_key)
-        name_text = "弱點名稱：" + (("\n" + "\n".join(names)) if names else empty)
-        if severity in name_paragraphs:
-            set_paragraph_text(name_paragraphs[severity], name_text)
-        if index < len(url_tables):
-            urls = sorted({f.endpoint for f in severity_findings if f.endpoint}, key=natural_key)
-            replace_rows(url_tables[index], [[url] for url in urls] or [[empty]], 1, 1)
+def _affected_system_prototypes(template_elements, doc):
+    heading = None
+    blank = None
+    name_paragraph = None
+    url_table = None
+    severity_paragraphs = {}
+    for element in template_elements:
+        if element.tag == qn("w:p"):
+            paragraph = Paragraph(element, doc)
+            text = norm(paragraph.text)
+            if heading is None and paragraph.style and paragraph.style.name == "Heading 3":
+                heading = deepcopy(element)
+            elif blank is None and not paragraph.text.strip():
+                blank = deepcopy(element)
+            elif text.startswith(norm("弱點名稱：")) and name_paragraph is None:
+                name_paragraph = deepcopy(element)
+            else:
+                for severity in SEVERITY_SEQUENCE:
+                    if text == norm(f"風險等級：{severity}"):
+                        severity_paragraphs[severity] = deepcopy(element)
+                        break
+        elif element.tag == qn("w:tbl") and url_table is None:
+            table = Table(element, doc)
+            if (len(table.rows) >= 1 and len(table.rows[0].cells) == 1
+                    and norm(table.rows[0].cells[0].text) == norm("URL")):
+                url_table = deepcopy(element)
+    return heading, (blank if blank is not None else OxmlElement("w:p")), severity_paragraphs, name_paragraph, url_table
+
+
+def _make_paragraph(xml, doc, text: str | None = None, term_colors: dict[str, str] | None = None):
+    element = deepcopy(xml) if xml is not None else OxmlElement("w:p")
+    paragraph = Paragraph(element, doc)
+    if text is not None:
+        set_paragraph_text(paragraph, text)
+    if term_colors:
+        color_terms_in_paragraph(paragraph, term_colors)
+    return element
+
+
+def _make_url_table(xml, doc, urls: list[str], empty: str):
+    element = deepcopy(xml)
+    table = Table(element, doc)
+    replace_rows(table, [[url] for url in urls] or [[empty]], 1, 1)
+    return element
 
 
 def _fill_affected_systems(doc, data, cfg):
-    """Generate「貳、依據受影響系統」by target and severity.
+    """Generate one independent name/URL block for every affected weakness.
 
-    Each target receives Critical/High/Medium/Low subsections.  The
-    「弱點名稱：」paragraph lists the vulnerability names belonging to that
-    target and severity, while the following URL table lists only that target's
-    affected URLs.  Empty subsections show N/A.
+    Structure: target -> severity -> vulnerability name -> URL table.  A blank
+    paragraph is inserted between vulnerability tables so Word never merges
+    adjacent blocks.  Empty severity sections retain a single N/A block.
     """
     located = _find_affected_system_template(doc)
     if not located:
         return
     body, start, end, template_elements = located
     empty = "N/A"
+    colors = _severity_colors(doc)
     specs = _wva_target_specs(data, cfg)
+    heading_xml, blank_xml, severity_xml, name_xml, url_xml = _affected_system_prototypes(template_elements, doc)
+    if heading_xml is None or name_xml is None or url_xml is None:
+        return
 
     original_children = list(body.iterchildren())
     insertion_anchor = original_children[end] if end < len(original_children) else None
     for child in original_children[start:end]:
         body.remove(child)
 
+    output_elements = []
     for spec in specs:
-        block = [deepcopy(x) for x in template_elements]
-        target_findings = [f for f in data.findings if _finding_matches_target(f, spec)]
-        _fill_affected_system_block(block, doc, spec, target_findings, empty)
-        for element in block:
-            if insertion_anchor is None:
-                body.append(element)
-            else:
-                insertion_anchor.addprevious(element)
+        output_elements.append(_make_paragraph(heading_xml, doc, spec["title"]))
+        output_elements.append(_make_paragraph(blank_xml, doc))
+        target_findings = [finding for finding in data.findings if _finding_matches_target(finding, spec)]
+        for severity in SEVERITY_SEQUENCE:
+            sev_template = severity_xml.get(severity)
+            output_elements.append(_make_paragraph(sev_template, doc, f"風險等級：{severity}"))
+            groups = _group_target_findings(target_findings, severity)
+            if not groups:
+                output_elements.append(_make_paragraph(name_xml, doc, f"弱點名稱：{empty}"))
+                output_elements.append(_make_url_table(url_xml, doc, [], empty))
+                output_elements.append(_make_paragraph(blank_xml, doc))
+                continue
+            for (_plugin_id, name), group_findings in groups:
+                urls = sorted({finding.endpoint for finding in group_findings if finding.endpoint}, key=natural_key)
+                output_elements.append(_make_paragraph(
+                    name_xml, doc, f"弱點名稱：{name or empty}",
+                    {name: colors.get(severity, "000000")} if name else None,
+                ))
+                output_elements.append(_make_url_table(url_xml, doc, urls, empty))
+                output_elements.append(_make_paragraph(blank_xml, doc))
+
+    for element in output_elements:
+        if insertion_anchor is None:
+            body.append(element)
+        else:
+            insertion_anchor.addprevious(element)
 
 
 def generate_wva(template: Path, output: Path, data: ReportData, cfg: ProjectConfig):
@@ -498,7 +570,14 @@ def generate_wva(template: Path, output: Path, data: ReportData, cfg: ProjectCon
     _fill_common(doc, data, cfg, colors)
     _fill_result_details(doc, data, cfg, colors)
     _fill_appendices(doc, data, cfg)
+    _color_unique_vulnerability_names(doc, data, colors)
     underline_confidentiality_names(doc, str(cfg.get_for("WVA", "CustomerName", "")))
     output.parent.mkdir(parents=True, exist_ok=True)
     doc.save(output)
-    patch_docx_package(output, cfg.yes("RemoveTemplateHighlight", True), cfg.yes("UpdateFieldsOnOpen", True))
+    patch_docx_package(
+        output,
+        cfg.yes("RemoveTemplateHighlight", True),
+        cfg.yes("UpdateFieldsOnOpen", True),
+        latin_font="Times New Roman",
+        east_asia_font="標楷體",
+    )

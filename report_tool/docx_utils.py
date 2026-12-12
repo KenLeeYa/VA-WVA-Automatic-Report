@@ -5,6 +5,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 from docx import Document
 from docx.oxml.ns import qn
+from docx.shared import Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
 
@@ -114,6 +115,68 @@ def replace_rows_preserve_templates(table, data: list[list[str]], data_start: in
                 set_cell_text(row.cells[i], val)
 
 
+
+def color_terms_in_paragraph(paragraph: Paragraph, term_colors: dict[str, str]):
+    """Color exact text terms while preserving surrounding run formatting.
+
+    Longer terms are matched first so a short vulnerability name contained in a
+    longer one does not split or override the longer match.
+    """
+    terms = sorted(
+        {str(term): str(color) for term, color in term_colors.items() if str(term)}.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    if not terms or not paragraph.runs:
+        return
+    full = "".join(run.text for run in paragraph.runs)
+    if not any(term in full for term, _color in terms):
+        return
+
+    source_runs = list(paragraph.runs)
+    spans = []
+    pos = 0
+    for run in source_runs:
+        end = pos + len(run.text)
+        spans.append((pos, end, run))
+        pos = end
+
+    pattern = re.compile("(" + "|".join(re.escape(term) for term, _color in terms) + ")")
+    color_map = {term: color for term, color in terms}
+    parts = []
+    cursor = 0
+    for match in pattern.finditer(full):
+        if match.start() > cursor:
+            parts.append((full[cursor:match.start()], None, cursor))
+        parts.append((match.group(0), color_map[match.group(0)], match.start()))
+        cursor = match.end()
+    if cursor < len(full):
+        parts.append((full[cursor:], None, cursor))
+
+    for run in source_runs:
+        paragraph._p.remove(run._r)
+
+    for text, color_hex, start in parts:
+        if not text:
+            continue
+        src = source_runs[0]
+        for a, b, run in spans:
+            if a <= start < b:
+                src = run
+                break
+        new_run = paragraph.add_run(text)
+        if src._r.rPr is not None:
+            if new_run._r.rPr is not None:
+                new_run._r.remove(new_run._r.rPr)
+            new_run._r.insert(0, deepcopy(src._r.rPr))
+        if color_hex:
+            new_run.font.color.rgb = RGBColor.from_string(color_hex)
+
+
+def color_terms_in_cell(cell, term_colors: dict[str, str]):
+    for paragraph in cell.paragraphs:
+        color_terms_in_paragraph(paragraph, term_colors)
+
 def underline_terms_in_paragraph(paragraph: Paragraph, terms: list[str]):
     """Underline exact terms while retaining the surrounding run formatting."""
     terms = sorted({str(t) for t in terms if str(t)}, key=len, reverse=True)
@@ -185,7 +248,46 @@ def fill_detail_table(table, values: list[str]):
             set_cell_text(table.rows[i].cells[1], val)
 
 
-def patch_docx_package(path: Path, remove_highlight: bool = True, update_fields: bool = True):
+
+
+def set_run_font_families(run, latin_font: str = "Times New Roman", east_asia_font: str = "標楷體", size_pt: float | None = None):
+    """Set Latin/digit and East Asian fonts without flattening run formatting."""
+    run.font.name = latin_font
+    rpr = run._r.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        from docx.oxml import OxmlElement
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    rfonts.set(qn("w:ascii"), latin_font)
+    rfonts.set(qn("w:hAnsi"), latin_font)
+    rfonts.set(qn("w:cs"), latin_font)
+    rfonts.set(qn("w:eastAsia"), east_asia_font)
+    if size_pt is not None:
+        run.font.size = Pt(size_pt)
+
+
+def apply_table_font_families(document, latin_font: str = "Times New Roman", east_asia_font: str = "標楷體", size_pt: float | None = None):
+    for table in document.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        set_run_font_families(run, latin_font, east_asia_font, size_pt)
+
+
+def apply_document_font_families(document, latin_font: str = "Times New Roman", east_asia_font: str = "標楷體", size_pt: float | None = None):
+    for paragraph in all_paragraphs(document):
+        for run in paragraph.runs:
+            set_run_font_families(run, latin_font, east_asia_font, size_pt)
+
+def patch_docx_package(
+    path: Path,
+    remove_highlight: bool = True,
+    update_fields: bool = True,
+    latin_font: str | None = None,
+    east_asia_font: str | None = None,
+):
     tmp=path.with_suffix(".tmp.docx")
     with ZipFile(path,"r") as zin, ZipFile(tmp,"w",ZIP_DEFLATED) as zout:
         for item in zin.infolist():
@@ -199,9 +301,22 @@ def patch_docx_package(path: Path, remove_highlight: bool = True, update_fields:
                     for n in root.xpath('//w:shd',namespaces=ns):
                         fill=(n.get(qn('w:fill')) or '').upper()
                         if fill in {'FFFF00','FFF2CC','FFE699','FFFF99'}: n.getparent().remove(n)
-                if update_fields:
-                    for field_begin in root.xpath('//w:fldChar[@w:fldCharType="begin"]', namespaces=ns):
-                        field_begin.set(qn('w:dirty'), 'true')
+                if latin_font or east_asia_font:
+                    for run in root.xpath('//w:r', namespaces=ns):
+                        rpr = run.find(qn('w:rPr'))
+                        if rpr is None:
+                            rpr = etree.Element(qn('w:rPr'))
+                            run.insert(0, rpr)
+                        rfonts = rpr.find(qn('w:rFonts'))
+                        if rfonts is None:
+                            rfonts = etree.Element(qn('w:rFonts'))
+                            rpr.insert(0, rfonts)
+                        if latin_font:
+                            rfonts.set(qn('w:ascii'), latin_font)
+                            rfonts.set(qn('w:hAnsi'), latin_font)
+                            rfonts.set(qn('w:cs'), latin_font)
+                        if east_asia_font:
+                            rfonts.set(qn('w:eastAsia'), east_asia_font)
                 if update_fields and item.filename=='word/settings.xml':
                     update=root.find(qn('w:updateFields'))
                     if update is None:

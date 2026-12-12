@@ -19,14 +19,13 @@ report_tool/analyzer.py
 report_tool/config.py
 report_tool/docx_utils.py
 report_tool/exporter.py
+report_tool/localization.py
 report_tool/models.py
 report_tool/parsers/__init__.py
 report_tool/parsers/appscan.py
 report_tool/parsers/generic.py
 report_tool/parsers/nessus.py
 report_tool/parsers/router.py
-report_tool/va_localization.json
-report_tool/va_localization.py
 report_tool/va_report.py
 report_tool/validator.py
 report_tool/wva_report.py
